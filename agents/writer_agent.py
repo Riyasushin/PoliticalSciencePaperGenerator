@@ -120,32 +120,159 @@ class WriterAgent(BaseAgent):
             {"role": "user", "content": user_prompt},
         ]
         
-        response = self.chat_completion(messages, temperature=0.7, max_tokens=8000)
+        max_retries = 3
+        for attempt in range(max_retries):
+            try:
+                response = self.chat_completion(
+                    messages, 
+                    temperature=0.7, 
+                    max_tokens=12000  # 增加token限制
+                )
+                
+                # Extract JSON
+                content = response
+                if "```json" in content:
+                    content = content.split("```json")[1].split("```")[0]
+                elif "```" in content:
+                    content = content.split("```")[1].split("```")[0]
+                
+                content = content.strip()
+                
+                # 尝试修复常见的JSON截断问题
+                content = self._fix_truncated_json(content)
+                
+                data = json.loads(content)
+                
+                draft = PaperDraft(
+                    title=data["title"],
+                    subtitle=data.get("subtitle"),
+                    abstract=data["abstract"],
+                    keywords=data["keywords"],
+                    introduction=data["introduction"],
+                    sections=data["sections"],
+                    conclusion=data["conclusion"],
+                    footnotes=data.get("footnotes", []),
+                    references=data.get("references", []),
+                    word_count=data.get("word_count", 0),
+                )
+                
+                self.log(f"初稿完成，字数: {draft.word_count}", style="green")
+                return draft
+                
+            except json.JSONDecodeError as e:
+                self.log(f"JSON解析失败 (尝试 {attempt + 1}/{max_retries}): {e}", style="yellow")
+                if attempt == max_retries - 1:
+                    # 最后一次尝试，使用更激进的方式修复
+                    try:
+                        content = self._aggressive_json_fix(content)
+                        data = json.loads(content)
+                        draft = PaperDraft(
+                            title=data["title"],
+                            subtitle=data.get("subtitle"),
+                            abstract=data["abstract"],
+                            keywords=data["keywords"],
+                            introduction=data["introduction"],
+                            sections=data["sections"],
+                            conclusion=data["conclusion"],
+                            footnotes=data.get("footnotes", []),
+                            references=data.get("references", []),
+                            word_count=data.get("word_count", 0),
+                        )
+                        return draft
+                    except Exception:
+                        raise ValueError(f"无法解析AI返回的JSON内容，请重试。错误: {e}")
+                # 继续重试
+                continue
+            except Exception as e:
+                self.log(f"生成失败 (尝试 {attempt + 1}/{max_retries}): {e}", style="yellow")
+                if attempt == max_retries - 1:
+                    raise
+                continue
+    
+    def _fix_truncated_json(self, content: str) -> str:
+        """修复常见的JSON截断问题。"""
+        # 1. 移除可能的末尾省略号
+        if content.rstrip().endswith('...'):
+            content = content.rstrip()[:-3]
         
-        # Extract JSON
-        content = response
-        if "```json" in content:
-            content = content.split("```json")[1].split("```")[0]
-        elif "```" in content:
-            content = content.split("```")[1].split("```")[0]
+        # 2. 检查字符串是否未闭合
+        # 统计引号数量
+        double_quotes = content.count('"')
+        # 简单的启发式：如果引号数量是奇数，可能需要补全
+        # 但这不总是准确的，所以下面会尝试补全结构
         
-        data = json.loads(content.strip())
+        # 3. 尝试补全常见的不完整结尾
+        open_braces = content.count('{') - content.count('}')
+        open_brackets = content.count('[') - content.count(']')
         
-        draft = PaperDraft(
-            title=data["title"],
-            subtitle=data.get("subtitle"),
-            abstract=data["abstract"],
-            keywords=data["keywords"],
-            introduction=data["introduction"],
-            sections=data["sections"],
-            conclusion=data["conclusion"],
-            footnotes=data.get("footnotes", []),
-            references=data.get("references", []),
-            word_count=data.get("word_count", 0),
-        )
+        # 添加缺失的闭合括号
+        result = content
+        while open_brackets > 0:
+            result += "]"
+            open_brackets -= 1
+        while open_braces > 0:
+            result += "}"
+            open_braces -= 1
         
-        self.log(f"初稿完成，字数: {draft.word_count}", style="green")
-        return draft
+        # 4. 修复可能截断的字符串值（简单启发式）
+        # 找到最后一个冒号，检查后面是否有未闭合的引号
+        lines = result.split('\n')
+        fixed_lines = []
+        for line in lines:
+            stripped = line.rstrip()
+            # 如果行以冒号或引号结尾，可能需要处理
+            if stripped.endswith('"') and stripped.count('"') % 2 == 0:
+                # 偶数引号，可能完整
+                fixed_lines.append(line)
+            elif stripped.endswith(':') or stripped.endswith('"'):
+                # 可能不完整的字符串，尝试修复
+                if '"' in stripped and stripped.count('"') % 2 == 1:
+                    # 奇数引号，补全
+                    fixed_lines.append(line + '\",')
+                else:
+                    fixed_lines.append(line)
+            elif stripped and not stripped.endswith((',', '}', ']')):
+                # 行未正确结束
+                if '"' in stripped:
+                    fixed_lines.append(line + '",')
+                else:
+                    fixed_lines.append(line + ',')
+            else:
+                fixed_lines.append(line)
+        
+        return '\n'.join(fixed_lines)
+    
+    def _aggressive_json_fix(self, content: str) -> str:
+        """更激进的JSON修复，作为最后手段。"""
+        import re
+        
+        # 1. 提取所有看起来是JSON的部分
+        # 尝试找到第一个 { 到最后一个 }
+        start = content.find('{')
+        end = content.rfind('}')
+        if start >= 0 and end > start:
+            content = content[start:end+1]
+        
+        # 2. 移除所有控制字符
+        content = re.sub(r'[\x00-\x1f\x7f-\x9f]', '', content)
+        
+        # 3. 尝试修复未转义的引号
+        # 这是一种简单的启发式，可能不完美
+        lines = content.split('\n')
+        result_lines = []
+        for line in lines:
+            # 简单的字符串修复
+            if line.count('"') % 2 == 1:
+                line = line + '"'
+            result_lines.append(line)
+        
+        result = '\n'.join(result_lines)
+        
+        # 4. 确保基本结构存在
+        if not result.endswith('}'):
+            result += '}'
+        
+        return result
 
 
 class RefinementAgent(BaseAgent):
@@ -203,16 +330,38 @@ class RefinementAgent(BaseAgent):
             {"role": "user", "content": user_prompt},
         ]
         
-        response = self.chat_completion(messages, temperature=0.5)
-        
-        # Extract JSON
-        content = response
-        if "```json" in content:
-            content = content.split("```json")[1].split("```")[0]
-        elif "```" in content:
-            content = content.split("```")[1].split("```")[0]
-        
-        return json.loads(content.strip())
+        max_retries = 2
+        for attempt in range(max_retries):
+            try:
+                response = self.chat_completion(messages, temperature=0.5, max_tokens=4000)
+                
+                # Extract JSON
+                content = response
+                if "```json" in content:
+                    content = content.split("```json")[1].split("```")[0]
+                elif "```" in content:
+                    content = content.split("```")[1].split("```")[0]
+                
+                content = content.strip()
+                
+                # 尝试修复常见的JSON截断问题
+                content = self._fix_truncated_json(content)
+                
+                return json.loads(content)
+                
+            except json.JSONDecodeError as e:
+                self.log(f"分析JSON解析失败 (尝试 {attempt + 1}/{max_retries}): {e}", style="yellow")
+                if attempt == max_retries - 1:
+                    # 返回默认的分析结果
+                    return {
+                        "content_issues": [],
+                        "structure_issues": [],
+                        "language_issues": [],
+                        "argument_issues": [],
+                        "evidence_issues": [],
+                        "priority": []
+                    }
+                continue
     
     def refine(
         self,
@@ -283,39 +432,83 @@ class RefinementAgent(BaseAgent):
             {"role": "user", "content": user_prompt},
         ]
         
-        response = self.chat_completion(messages, temperature=0.6, max_tokens=8000)
+        max_retries = 2
+        for attempt in range(max_retries):
+            try:
+                response = self.chat_completion(
+                    messages, 
+                    temperature=0.6, 
+                    max_tokens=12000  # 增加token限制
+                )
+                
+                # Extract JSON
+                content = response
+                if "```json" in content:
+                    content = content.split("```json")[1].split("```")[0]
+                elif "```" in content:
+                    content = content.split("```")[1].split("```")[0]
+                
+                content = content.strip()
+                
+                # 尝试修复常见的JSON截断问题
+                content = self._fix_truncated_json(content)
+                
+                data = json.loads(content)
+                
+                refined_draft = PaperDraft(
+                    title=data["title"],
+                    subtitle=data.get("subtitle"),
+                    abstract=data["abstract"],
+                    keywords=data["keywords"],
+                    introduction=data["introduction"],
+                    sections=data["sections"],
+                    conclusion=data["conclusion"],
+                    footnotes=data.get("footnotes", []),
+                    references=data.get("references", []),
+                    word_count=data.get("word_count", 0),
+                )
+                
+                # Record refinement
+                self.refinement_history.append({
+                    "type": refinement_type.value,
+                    "issues": issues,
+                    "changes": data.get("changes_summary", ""),
+                })
+                
+                self.log(f"修改完成，新字数: {refined_draft.word_count}", style="green")
+                return refined_draft
+                
+            except json.JSONDecodeError as e:
+                self.log(f"JSON解析失败 (尝试 {attempt + 1}/{max_retries}): {e}", style="yellow")
+                if attempt == max_retries - 1:
+                    raise ValueError(f"Refine阶段无法解析AI返回的JSON内容: {e}")
+                continue
+            except Exception as e:
+                self.log(f"Refine失败 (尝试 {attempt + 1}/{max_retries}): {e}", style="yellow")
+                if attempt == max_retries - 1:
+                    raise
+                continue
+    
+    def _fix_truncated_json(self, content: str) -> str:
+        """修复常见的JSON截断问题（与WriterAgent相同的实现）."""
+        # 1. 移除可能的末尾省略号
+        if content.rstrip().endswith('...'):
+            content = content.rstrip()[:-3]
         
-        # Extract JSON
-        content = response
-        if "```json" in content:
-            content = content.split("```json")[1].split("```")[0]
-        elif "```" in content:
-            content = content.split("```")[1].split("```")[0]
+        # 2. 尝试补全常见的不完整结尾
+        open_braces = content.count('{') - content.count('}')
+        open_brackets = content.count('[') - content.count(']')
         
-        data = json.loads(content.strip())
+        # 添加缺失的闭合括号
+        result = content
+        while open_brackets > 0:
+            result += "]"
+            open_brackets -= 1
+        while open_braces > 0:
+            result += "}"
+            open_braces -= 1
         
-        refined_draft = PaperDraft(
-            title=data["title"],
-            subtitle=data.get("subtitle"),
-            abstract=data["abstract"],
-            keywords=data["keywords"],
-            introduction=data["introduction"],
-            sections=data["sections"],
-            conclusion=data["conclusion"],
-            footnotes=data.get("footnotes", []),
-            references=data.get("references", []),
-            word_count=data.get("word_count", 0),
-        )
-        
-        # Record refinement
-        self.refinement_history.append({
-            "type": refinement_type.value,
-            "issues": issues,
-            "changes": data.get("changes_summary", ""),
-        })
-        
-        self.log(f"修改完成，新字数: {refined_draft.word_count}", style="green")
-        return refined_draft
+        return result
     
     def _draft_to_text(self, draft: PaperDraft) -> str:
         """Convert draft to text format."""

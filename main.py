@@ -138,12 +138,13 @@ def run_pipeline(
         ) = create_agents(config)
     
     # Create pipelines (使用交互式选题流程)
-    selector = InteractiveSelector()
+    selector = InteractiveSelector(review_mode=config.review_mode)
     idea_pipeline = InteractiveIdeaPipeline(
         generator=idea_generator,
         reviewer=idea_reviewer,
         selector=selector,
         max_rounds=config.max_idea_rounds,
+        review_mode=config.review_mode,
     )
     
     writing_pipeline = WritingPipeline(
@@ -240,6 +241,7 @@ def main():
   OPENAI_BASE_URL   API基础URL (可选，默认Kimi)
   MODEL             模型名称 (默认: kimi-latest)
   COURSE_TYPE       课程类型 (默认: 史纲)
+  REVIEW_MODE       审查模式: manual(人工) 或 auto(AI自动) (默认: manual)
 
 支持的课程类型:
   史纲    - 中国近现代史纲要
@@ -261,6 +263,9 @@ def main():
   
   # 使用自定义要求
   python main.py --course 史纲 --topic-file my_topic.md
+  
+  # 使用AI自动审查模式（无需交互）
+  python main.py --course 史纲 --auto-review
         """
     )
     
@@ -310,6 +315,11 @@ def main():
         action="store_true",
         help="不保存中间结果",
     )
+    parser.add_argument(
+        "--auto-review",
+        action="store_true",
+        help="使用AI自动审查模式（不交互，自动选择最佳选题）",
+    )
     
     args = parser.parse_args()
     
@@ -324,6 +334,9 @@ def main():
         config.output_dir = args.output_dir
         config.max_word_count = args.max_words
         config.course_type = args.course
+        # 命令行参数覆盖环境变量
+        if args.auto_review:
+            config.review_mode = "auto"
         config.ensure_initialized()
         config.validate()
     except ValueError as e:

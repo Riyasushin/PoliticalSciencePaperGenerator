@@ -36,12 +36,17 @@ class UserChoice:
 
 class InteractiveSelector:
     """
-    交互式选题器：AI先筛选，通过的交给用户拍板
+    交互式选题器：AI先筛选，通过的交给用户或AI自动选择
+    
+    支持两种模式：
+    - manual: 人工审查，用户选择
+    - auto: AI自动审查，自动选择最佳选题
     """
     
-    def __init__(self, min_score: int = 80):
-        self.name = "UserSelector"
+    def __init__(self, min_score: int = 80, review_mode: str = "manual"):
+        self.name = "Selector"
         self.min_score = min_score  # 通过的最低分数
+        self.review_mode = review_mode  # "manual" 或 "auto"
     
     def display_reviewed_ideas(self, reviewed_ideas: List[ReviewedIdea], course_config: CourseConfig):
         """Display AI评审后的选题（只显示通过的）."""
@@ -88,9 +93,31 @@ class InteractiveSelector:
     def get_user_choice(self, reviewed_ideas: List[ReviewedIdea]) -> UserChoice:
         """
         获取用户选择（只从通过的里面选）
+        在 auto 模式下，自动选择最佳选题
         """
         passed = [r for r in reviewed_ideas if r.is_approved]
         
+        # Auto mode: 自动选择最佳选题
+        if self.review_mode == "auto":
+            best = self.auto_select_best(reviewed_ideas)
+            if best:
+                passed_list = [r for r in reviewed_ideas if r.is_approved]
+                if best in passed_list:
+                    index = passed_list.index(best)
+                else:
+                    index = 0
+                return UserChoice(
+                    action="accept",
+                    selected_index=index
+                )
+            else:
+                # 没有可用选题，重新生成
+                return UserChoice(
+                    action="reject_all",
+                    feedback="AI自动选择：当前没有合适的选题，请重新生成"
+                )
+        
+        # Manual mode: 人工选择
         if not passed:
             # 没有通过的，只能重新生成或自定义
             console.print(Panel(
@@ -166,6 +193,20 @@ class InteractiveSelector:
     
     def confirm_selection(self, idea: Idea, review_info: Optional[ReviewedIdea] = None) -> bool:
         """Ask user to confirm the final selection."""
+        # Auto mode: skip user confirmation
+        if self.review_mode == "auto":
+            score_text = f" (AI评分: {review_info.score}/100)" if review_info else ""
+            console.print(Panel(
+                f"[bold green]✓ AI自动选择选题[/bold green]\n\n"
+                f"标题: {idea.title}\n"
+                f"角度: {idea.angle}\n"
+                f"核心论点: {idea.core_argument}"
+                f"{score_text}",
+                border_style="green"
+            ))
+            return True
+        
+        # Manual mode: ask user
         score_text = f"\nAI评分: {review_info.score}/100" if review_info else ""
         
         console.print(Panel(
@@ -178,6 +219,27 @@ class InteractiveSelector:
         ))
         
         return Confirm.ask("确认使用这个选题？")
+    
+    def auto_select_best(self, reviewed_ideas: List[ReviewedIdea]) -> Optional[ReviewedIdea]:
+        """
+        AI自动选择最佳选题。
+        优先选择通过评审的，如果没有则选择评分最高的。
+        """
+        if not reviewed_ideas:
+            return None
+        
+        # 先找通过评审的
+        passed = [r for r in reviewed_ideas if r.is_approved]
+        if passed:
+            # 按评分排序，选最高的
+            best = max(passed, key=lambda x: x.score)
+            console.print(f"[dim]AI从 {len(passed)} 个通过评审的选题中选择最佳: {best.idea.title} (评分: {best.score})[/dim]")
+            return best
+        
+        # 没有通过的，选评分最高的
+        best = max(reviewed_ideas, key=lambda x: x.score)
+        console.print(f"[yellow]未找到通过评审的选题，AI选择评分最高的: {best.idea.title} (评分: {best.score})[/yellow]")
+        return best
 
 
 class InteractiveIdeaPipeline:
@@ -185,8 +247,12 @@ class InteractiveIdeaPipeline:
     交互式选题流程：
     1. AI生成多个选题
     2. AI评审筛选（只保留合格的）
-    3. 用户从通过的里面拍板选择
-    4. 用户可多次打回重新生成，直到达到上限
+    3. 用户从通过的里面拍板选择（或AI自动选择）
+    4. 支持多次打回重新生成，直到达到上限
+    
+    支持两种审查模式：
+    - manual: 人工审查，用户交互选择
+    - auto: AI自动审查，自动选择最佳选题
     """
     
     def __init__(
@@ -195,25 +261,40 @@ class InteractiveIdeaPipeline:
         reviewer,
         selector: InteractiveSelector,
         max_rounds: int = 5,
+        review_mode: str = "manual",
     ):
         self.generator = generator
         self.reviewer = reviewer
         self.selector = selector
         self.max_rounds = max_rounds  # 最大生成轮次（包括首次生成）
+        self.review_mode = review_mode  # "manual" 或 "auto"
     
     def _display_status(self, current_round: int, total_rounds: int, history_feedback: list):
         """显示当前选题状态."""
         remaining = total_rounds - current_round
         
-        if current_round == 1:
-            status_text = f"[bold cyan]首次生成选题[/bold cyan] | 最多可打回 {remaining} 次"
-        elif remaining > 0:
-            status_text = f"[bold yellow]第 {current_round} 轮生成[/bold yellow] | 还可打回 {remaining} 次"
+        if self.review_mode == "auto":
+            # Auto mode: 简化显示
+            if current_round == 1:
+                status_text = f"[bold cyan]AI首次生成选题[/bold cyan]"
+            elif remaining > 0:
+                status_text = f"[bold yellow]AI第 {current_round} 轮生成[/bold yellow] | 还剩 {remaining} 次机会"
+            else:
+                status_text = f"[bold red]AI最后一次生成机会[/bold red]"
+            
+            if history_feedback:
+                status_text += f"\n[dim]已尝试 {len(history_feedback)} 轮[/dim]"
         else:
-            status_text = f"[bold red]最后一次生成机会[/bold red] | 本轮必须选择"
-        
-        if history_feedback:
-            status_text += f"\n[dim]已累计打回 {len(history_feedback)} 次[/dim]"
+            # Manual mode: 详细显示
+            if current_round == 1:
+                status_text = f"[bold cyan]首次生成选题[/bold cyan] | 最多可打回 {remaining} 次"
+            elif remaining > 0:
+                status_text = f"[bold yellow]第 {current_round} 轮生成[/bold yellow] | 还可打回 {remaining} 次"
+            else:
+                status_text = f"[bold red]最后一次生成机会[/bold red] | 本轮必须选择"
+            
+            if history_feedback:
+                status_text += f"\n[dim]已累计打回 {len(history_feedback)} 次[/dim]"
         
         console.print(Panel(
             status_text,
@@ -230,13 +311,23 @@ class InteractiveIdeaPipeline:
         Run the interactive idea exploration pipeline.
         支持多次打回重新生成，直到达到最大轮次上限。
         """
-        console.print(Panel(
-            f"[bold cyan]Part 1: 交互式选题探索[/bold cyan]\n"
-            f"课程: {course_config.name}\n"
-            f"流程: AI生成 → AI评审筛选 → 用户拍板\n"
-            f"[dim]最多允许打回 {self.max_rounds - 1} 次（共 {self.max_rounds} 轮生成）[/dim]",
-            border_style="cyan"
-        ))
+        # 根据审查模式显示不同信息
+        if self.review_mode == "auto":
+            console.print(Panel(
+                f"[bold cyan]Part 1: AI自动选题探索[/bold cyan]\n"
+                f"课程: {course_config.name}\n"
+                f"模式: [yellow]AI自动审查[/yellow] | 流程: AI生成 → AI评审 → AI自动选择\n"
+                f"[dim]最多尝试 {self.max_rounds} 轮生成[/dim]",
+                border_style="cyan"
+            ))
+        else:
+            console.print(Panel(
+                f"[bold cyan]Part 1: 交互式选题探索[/bold cyan]\n"
+                f"课程: {course_config.name}\n"
+                f"模式: [green]人工审查[/green] | 流程: AI生成 → AI评审筛选 → 用户拍板\n"
+                f"[dim]最多允许打回 {self.max_rounds - 1} 次（共 {self.max_rounds} 轮生成）[/dim]",
+                border_style="cyan"
+            ))
         
         round_num = 0
         history_feedback = []
@@ -357,9 +448,38 @@ class InteractiveIdeaPipeline:
     ) -> UserChoice:
         """
         获取用户选择，根据剩余次数调整选项提示。
+        Auto模式下自动选择，Manual模式下交互选择。
         """
         passed = [r for r in reviewed_ideas if r.is_approved]
         
+        # Auto mode: AI自动选择
+        if self.review_mode == "auto":
+            best = self.selector.auto_select_best(reviewed_ideas)
+            if best:
+                # 找到最佳选题在passed列表中的索引
+                if best.is_approved:
+                    index = passed.index(best)
+                else:
+                    index = 0
+                
+                console.print(f"[dim]AI自动选择: {best.idea.title} (评分: {best.score})[/dim]")
+                return UserChoice(
+                    action="accept",
+                    selected_index=index
+                )
+            else:
+                # 没有可用选题，需要重新生成
+                if remaining_rounds > 0:
+                    return UserChoice(
+                        action="reject_all",
+                        feedback="AI自动选择：当前无合适选题，重新生成"
+                    )
+                else:
+                    # 没有剩余次数，强制使用最佳选题
+                    best = max(reviewed_ideas, key=lambda x: x.score)
+                    return UserChoice(action="accept", selected_index=0)
+        
+        # Manual mode: 人工选择
         # 根据剩余次数显示不同的提示
         if remaining_rounds > 0:
             reject_text = f"{len(passed)+1}. 都不满意，打回重新生成（还剩 {remaining_rounds} 次机会）"

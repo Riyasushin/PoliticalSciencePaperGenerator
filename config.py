@@ -152,6 +152,9 @@ class Config:
     max_idea_rounds: int = 5
     max_refinement_rounds: int = 3
     
+    # Review mode: "manual" (人工审查) or "auto" (AI自动审查)
+    review_mode: str = "manual"
+    
     # Paper settings
     min_word_count: int = 2500
     max_word_count: int = 6000
@@ -181,6 +184,7 @@ class Config:
             max_tokens=int(os.getenv("MAX_TOKENS", "8000")),
             max_idea_rounds=int(os.getenv("MAX_IDEA_ROUNDS", "5")),
             max_refinement_rounds=int(os.getenv("MAX_REFINEMENT_ROUNDS", "3")),
+            review_mode=os.getenv("REVIEW_MODE", "manual").lower(),
             min_word_count=int(os.getenv("MIN_WORD_COUNT", "2500")),
             max_word_count=int(os.getenv("MAX_WORD_COUNT", "6000")),
             output_dir=os.getenv("OUTPUT_DIR", "output"),
