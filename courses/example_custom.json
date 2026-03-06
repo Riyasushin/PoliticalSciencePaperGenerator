@@ -1,0 +1,17 @@
+{
+  "name": "自定义课程示例",
+  "domain": "你的研究领域",
+  "time_period": "可选的时间范围",
+  "topic_guidance": "如何选题的指导说明",
+  "angle_examples": [
+    "切入角度示例1",
+    "切入角度示例2",
+    "切入角度示例3"
+  ],
+  "writing_style": "期望的写作风格描述",
+  "citation_format": "脚注",
+  "special_requirements": [
+    "特殊要求1",
+    "特殊要求2"
+  ]
+}
